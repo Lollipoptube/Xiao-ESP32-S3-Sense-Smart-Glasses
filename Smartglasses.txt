@@ -1,0 +1,705 @@
+/*
+ * Smart Glasses  (XIAO ESP32S3 Sense + 0.96" OLED + MAX98357A + 2 Buttons)
+ *
+ * Modes
+ *   CLOCK : Show clock on OLED (default)
+ *   AI    : Speak -> Deepgram(STT) -> Kimi(answer) -> Deepgram TTS -> Speaker
+ *   STT   : Deepgram real-time captions (hearing aid) -> OLED
+ *
+ * Buttons
+ *   BTN1 : CLOCK/STT -> AI,  AI -> CLOCK
+ *   BTN2 : CLOCK/AI  -> STT, STT -> CLOCK
+ *   (In AI, BTN2 switches directly to STT; in STT, BTN1 switches directly to AI)
+ *
+ * Required settings
+ *   - Board: XIAO_ESP32S3 (esp32 board package 3.x or later)
+ *   - Tools > PSRAM : "OPI PSRAM"  (required for AI mode recording buffer)
+ *   - Libraries: U8g2, WebSockets(Markus Sattler), ArduinoJson (v7)
+ */
+
+#include <WiFi.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <WebSocketsClient.h>
+#include <ArduinoJson.h>
+#include <U8g2lib.h>
+#include <Wire.h>
+#include <ESP_I2S.h>
+#include <time.h>
+#include <vector>
+
+struct Btn { uint8_t pin; bool last; uint32_t t; };
+
+// ===================== User settings =====================
+const char* WIFI_SSID     = "Enter WIFI SSID";
+const char* WIFI_PASS     = "Enter WIFI Password";
+const char* DEEPGRAM_KEY  = "Enter Deepgram API Key";
+const char* KIMI_KEY      = "Enter API Key";   // <- Paste your Kimi(Moonshot) API key here
+// Choose the URL according to the site where you got the key (overseas/China keys are not compatible)
+//   platform.moonshot.ai  (overseas) -> https://api.moonshot.ai/v1/chat/completions
+//   platform.moonshot.cn  (China)    -> https://api.moonshot.cn/v1/chat/completions
+const char* KIMI_URL      = "https://api.moonshot.cn/v1/chat/completions";
+const char* KIMI_MODEL    = "kimi-k2.6";             // Model name (check the model list in the console)
+
+
+const char* STT_LANG      = "en";                    // Deepgram language
+const char* TZ_INFO       = "UTC-8";                 // China time
+
+// ===================== Pins (XIAO ESP32S3) =====================
+#define PIN_BTN_AI     2    // D1
+#define PIN_BTN_STT    4    // D3
+#define PIN_OLED_SDA   5    // D4
+#define PIN_OLED_SCL   6    // D5
+#define PIN_I2S_BCLK   8    // D8  -> MAX98357A BCLK
+#define PIN_I2S_LRC    7    // D9  -> MAX98357A LRC
+#define PIN_I2S_DIN    9    // D10 -> MAX98357A DIN
+#define PIN_PDM_CLK    42   // Onboard microphone
+#define PIN_PDM_DATA   41   // Onboard microphone
+
+// ===================== Audio parameters =====================
+const int   MIC_RATE       = 16000;
+const int   TTS_RATE       = 24000;   // OpenAI pcm output is 24kHz
+const int   MIC_GAIN       = 4;       // Increase if PDM mic is too quiet
+const float SPK_VOLUME     = 0.6f;    // 0.0 ~ 1.0
+const int   CHUNK          = 512;     // Number of samples (about 32ms)
+
+const int   VAD_START      = 600;     // Speech starts if average level is above this
+const int   VAD_STOP       = 350;     // Silence if below this
+const int   SILENCE_END_MS = 1200;    // Speech ends if silence lasts this long
+const int   MIN_REC_MS     = 500;
+const int   MAX_REC_SEC    = 4;
+#define DEBUG_LEVEL 1                 // Set to 1 to print mic level to serial
+
+// ===================== Global objects =====================
+U8G2_SSD1306_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
+I2SClass mic, spk;
+WebSocketsClient webSocket;
+
+enum Mode { MODE_CLOCK, MODE_AI, MODE_STT };
+volatile Mode     g_mode  = MODE_CLOCK;
+volatile uint32_t g_epoch = 0;        // Incremented whenever mode changes (abort signal)
+
+// Text to show on OLED (worker -> main)
+SemaphoreHandle_t dispMutex;
+String   dispText;
+bool     dispTail  = true;            // true: follow last line, false: auto-scroll from beginning
+uint32_t dispStamp = 0;
+
+// AI
+uint8_t* recRaw = nullptr;            // WAV header(44) + PCM
+size_t   recMaxSamples = 0;
+struct Turn { String q, a; };
+std::vector<Turn> history;
+
+// STT
+String   wsHeader;
+bool     sttConnected = false;
+String   sttCommitted, sttInterim;
+uint32_t sttLastResult = 0;
+
+// ===================== Screen text =====================
+void setDisp(const String& t, bool tail) {
+  xSemaphoreTake(dispMutex, portMAX_DELAY);
+  dispText = t; dispTail = tail; dispStamp = millis();
+  xSemaphoreGive(dispMutex);
+}
+
+// Wrap text to fit 128px width based on Korean(16px) / English(8px)
+void wrapText(const String& s, std::vector<String>& lines) {
+  lines.clear();
+  String cur = ""; int w = 0; size_t i = 0;
+  while (i < s.length()) {
+    uint8_t c = s[i];
+    int len = (c < 0x80) ? 1 : ((c >> 5) == 0x6) ? 2 : ((c >> 4) == 0xE) ? 3 : 4;
+    if (c == '\n') { lines.push_back(cur); cur = ""; w = 0; i++; continue; }
+    if (c == ' ' && cur.length() == 0) { i++; continue; }
+    int cw = (c < 0x80) ? 8 : 16;
+    if (w + cw > 128) { lines.push_back(cur); cur = ""; w = 0; }
+    cur += s.substring(i, i + len);
+    w += cw; i += len;
+  }
+  if (cur.length() || lines.empty()) lines.push_back(cur);
+}
+
+void drawTextScreen() {
+  String t; bool tail; uint32_t stamp;
+  xSemaphoreTake(dispMutex, portMAX_DELAY);
+  t = dispText; tail = dispTail; stamp = dispStamp;
+  xSemaphoreGive(dispMutex);
+
+  std::vector<String> lines;
+  wrapText(t, lines);
+  int total = lines.size();
+  int maxOff = max(0, total - 4);
+  int first = tail ? maxOff : min(maxOff, (int)((millis() - stamp) / 2500));
+
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_unifont_t_korean2);
+  for (int r = 0; r < 4 && first + r < total; r++) {
+    u8g2.setCursor(0, 14 + 16 * r);
+    u8g2.print(lines[first + r]);
+  }
+  u8g2.sendBuffer();
+}
+
+void drawClock() {
+  static const char* WD[7] = {"Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"};
+  struct tm t;
+  u8g2.clearBuffer();
+  if (!getLocalTime(&t, 0)) {
+    u8g2.setFont(u8g2_font_unifont_t_korean2);
+    u8g2.setCursor(0, 36);
+    u8g2.print("Syncing time..");
+  } else {
+    char date[32];
+    snprintf(date, sizeof(date), "%d/%d (%s)", t.tm_mon + 1, t.tm_mday, WD[t.tm_wday]);
+    u8g2.setFont(u8g2_font_unifont_t_korean2);
+    int dw = u8g2.getUTF8Width(date);
+    u8g2.setCursor((128 - dw) / 2, 14);
+    u8g2.print(date);
+
+    char tm[8];
+    snprintf(tm, sizeof(tm), "%02d:%02d", t.tm_hour, t.tm_min);
+    u8g2.setFont(u8g2_font_logisoso32_tn);
+    int w = u8g2.getStrWidth(tm);
+    u8g2.drawStr((128 - w) / 2, 60, tm);
+  }
+  u8g2.sendBuffer();
+}
+
+void drawBoot(const char* msg) {
+  u8g2.clearBuffer();
+  u8g2.setFont(u8g2_font_unifont_t_korean2);
+  u8g2.setCursor(0, 36);
+  u8g2.print(msg);
+  u8g2.sendBuffer();
+}
+
+// ===================== Microphone =====================
+// Read samples and apply software gain. Returns average absolute value (level).
+size_t readMicChunk(int16_t* out, size_t n, int* level) {
+  size_t got = mic.readBytes((char*)out, n * 2) / 2;
+  long sum = 0;
+  for (size_t i = 0; i < got; i++) {
+    int32_t v = (int32_t)out[i] * MIC_GAIN;
+    if (v > 32767) v = 32767;
+    if (v < -32768) v = -32768;
+    out[i] = (int16_t)v;
+    sum += abs(v);
+  }
+  *level = got ? (int)(sum / got) : 0;
+  return got;
+}
+
+void flushMic(uint32_t ms) {
+  static int16_t tmp[CHUNK]; int lv;
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms) readMicChunk(tmp, CHUNK, &lv);
+}
+
+// ===================== Deepgram real-time captions (STT mode) =====================
+void trimUtf8Tail(String& s, size_t maxBytes) {
+  if (s.length() <= maxBytes) return;
+  size_t cut = s.length() - maxBytes;
+  while (cut < s.length() && (((uint8_t)s[cut]) & 0xC0) == 0x80) cut++;
+  s = s.substring(cut);
+}
+
+void wsEvent(WStype_t type, uint8_t* payload, size_t length) {
+  switch (type) {
+    case WStype_CONNECTED:
+      sttConnected = true;
+      sttCommitted = ""; sttInterim = "";
+      setDisp("Caption mode\nSpeak now...", true);
+      break;
+    case WStype_DISCONNECTED:
+      if (sttConnected) setDisp("Disconnected\nReconnecting...", true);
+      sttConnected = false;
+      break;
+    case WStype_TEXT: {
+      JsonDocument doc;
+      if (deserializeJson(doc, payload, length)) break;
+      const char* tr = doc["channel"]["alternatives"][0]["transcript"] | "";
+      String t(tr);
+      if (t.length() == 0) break;
+      bool fin = doc["is_final"] | false;
+      if (fin) {
+        sttCommitted += (sttCommitted.length() ? " " : "") + t;
+        sttInterim = "";
+        trimUtf8Tail(sttCommitted, 240);
+      } else {
+        sttInterim = t;
+      }
+      sttLastResult = millis();
+      String all = sttCommitted;
+      if (sttInterim.length()) all += (all.length() ? " " : "") + sttInterim;
+      setDisp(all, true);
+      break;
+    }
+    default: break;
+  }
+}
+
+void sttEnter() {
+  sttConnected = false; sttCommitted = ""; sttInterim = "";
+  wsHeader = String("Authorization: Token ") + DEEPGRAM_KEY;
+  String path = String("/v1/listen?model=nova-2&language=") + STT_LANG +
+                "&encoding=linear16&sample_rate=16000&channels=1"
+                "&interim_results=true&smart_format=true&endpointing=300";
+  webSocket.setExtraHeaders(wsHeader.c_str());
+  webSocket.onEvent(wsEvent);
+  webSocket.setReconnectInterval(3000);
+  webSocket.beginSSL("api.deepgram.com", 443, path.c_str(), "", "");
+  setDisp("Caption mode\nConnecting...", true);
+}
+
+void sttLeave() {
+  if (sttConnected) webSocket.sendTXT("{\"type\":\"CloseStream\"}");
+  webSocket.disconnect();
+  sttConnected = false;
+}
+
+void sttStep() {
+  webSocket.loop();
+  if (!sttConnected) { vTaskDelay(pdMS_TO_TICKS(10)); return; }
+  static int16_t chunk[CHUNK]; int lv;
+  size_t got = readMicChunk(chunk, CHUNK, &lv);
+  if (got) webSocket.sendBIN((uint8_t*)chunk, got * 2);
+
+  // Clear captions if no speech for 10 seconds
+  if (sttCommitted.length() && millis() - sttLastResult > 10000) {
+    sttCommitted = ""; sttInterim = "";
+    setDisp("Speak now...", true);
+  }
+}
+
+// ===================== AI mode =====================
+inline bool aborted(uint32_t ep) { return g_epoch != ep; }
+
+void writeWavHeader(uint8_t* h, uint32_t dataBytes) {
+  memcpy(h, "RIFF", 4);          *(uint32_t*)(h + 4)  = 36 + dataBytes;
+  memcpy(h + 8, "WAVEfmt ", 8);  *(uint32_t*)(h + 16) = 16;
+  *(uint16_t*)(h + 20) = 1;      *(uint16_t*)(h + 22) = 1;
+  *(uint32_t*)(h + 24) = MIC_RATE;
+  *(uint32_t*)(h + 28) = MIC_RATE * 2;
+  *(uint16_t*)(h + 32) = 2;      *(uint16_t*)(h + 34) = 16;
+  memcpy(h + 36, "data", 4);    *(uint32_t*)(h + 40) = dataBytes;
+}
+
+// Deepgram REST speech recognition
+bool transcribe(uint8_t* wav, size_t len, String& out) {
+  WiFiClientSecure client; client.setInsecure();
+  HTTPClient http;
+  String url = String("https://api.deepgram.com/v1/listen?model=nova-2&smart_format=true&language=") + STT_LANG;
+  http.begin(client, url);
+  http.addHeader("Authorization", String("Token ") + DEEPGRAM_KEY);
+  http.addHeader("Content-Type", "audio/wav");
+  http.setTimeout(20000);
+  int code = http.POST(wav, len);
+  Serial.printf("Deepgram HTTP code: %d\n", code);
+  Serial.printf("Audio bytes sent: %u\n", (unsigned int)len);
+  bool ok = false;
+  if (code == 200) {
+    String resp = http.getString();
+
+    Serial.println("Deepgram response:");
+    Serial.println(resp);
+
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(
+      doc,
+      resp,
+      DeserializationOption::NestingLimit(20)
+    );
+
+    if (err) {
+    Serial.print("JSON parse error: ");
+    Serial.println(err.c_str());
+    } else {
+      const char* t =
+        doc["results"]["channels"][0]["alternatives"][0]["transcript"] | "";
+
+      out = t;
+      ok = true;
+
+      Serial.print("Transcript: ");
+      Serial.println(out);
+    }
+  }  else {
+    Serial.printf("Deepgram HTTP error: %d\n", code);
+    Serial.println(http.errorToString(code));
+    Serial.println(http.getString());
+  }
+  http.end();
+  return ok;
+}
+
+// Kimi(Moonshot) chat - OpenAI compatible API
+int g_lastAiCode = 0;   // Last Kimi HTTP result (for error diagnostics)
+
+bool askKimi(const String& q, String& answer) {
+  bool isK25 = String(KIMI_MODEL).startsWith("kimi-k2.5");
+
+  JsonDocument req;
+  req["model"] = KIMI_MODEL;
+  req["max_tokens"] = 1200;
+  req["stream"] = false;
+  if (isK25) {
+    // kimi-k2.5 defaults to 'thinking mode', which is slow and may consume all tokens, so disable it.
+    // (k2.5 cannot change temperature etc., so do not send it)
+    JsonObject thinking = req["thinking"].to<JsonObject>();
+    thinking["type"] = "disabled";
+  } else {
+    req["temperature"] = 1;
+  }
+  JsonArray msgs = req["messages"].to<JsonArray>();
+  JsonObject sys = msgs.add<JsonObject>();
+  sys["role"] = "system";
+  sys["content"] = "You are a voice assistant in smart glasses. Your name is Paul. Always answer in English, "
+                   "in 1-3 short sentences. No markdown, emojis, or special characters.";
+  for (auto& t : history) {
+    JsonObject u = msgs.add<JsonObject>(); u["role"] = "user";      u["content"] = t.q;
+    JsonObject a = msgs.add<JsonObject>(); a["role"] = "assistant"; a["content"] = t.a;
+  }
+  JsonObject um = msgs.add<JsonObject>();
+  um["role"] = "user"; um["content"] = q;
+
+  String body; serializeJson(req, body);
+
+  WiFiClientSecure client; client.setInsecure();
+  HTTPClient http;
+  http.begin(client, KIMI_URL);
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", String("Bearer ") + KIMI_KEY);
+  http.setTimeout(30000);
+  Serial.println("Body: " + body);
+  int code = http.POST(body);
+  g_lastAiCode = code;
+  bool ok = false;
+  if (code == 200) {
+    String resp = http.getString();
+    JsonDocument doc;
+    DeserializationError err = deserializeJson(doc, resp);
+    if (!err) {
+      const char* c = doc["choices"][0]["message"]["content"] | "";
+      answer = c; answer.trim();
+      ok = answer.length() > 0;
+    }
+    if (!ok) {
+      g_lastAiCode = -100;
+      Serial.println("Kimi: empty/invalid answer");
+      Serial.println(resp);
+    }
+  } else {
+    Serial.printf("Kimi HTTP %d (%s)\n", code, http.errorToString(code).c_str());
+    if (code > 0) Serial.println(http.getString());   // Error details from Kimi
+  }
+  http.end();
+  if (ok) {
+    history.push_back({q, answer});
+    if (history.size() > 3) history.erase(history.begin());
+  }
+  return ok;
+}
+
+// Stream that sends HTTP response (PCM 24kHz s16le) directly to I2S speaker
+class I2SSink : public Stream {
+ public:
+  explicit I2SSink(uint32_t ep) : epoch(ep) {}
+  size_t write(const uint8_t* buf, size_t len) override {
+    size_t pos = 0;
+    while (pos < len) {
+      if (g_epoch != epoch) return 0;          // Mode changed -> stop playback
+      int16_t tmp[256]; int n = 0;
+      while (pos < len && n < 256) {
+        int16_t s;
+        if (hasCarry) {
+          s = (int16_t)(carry | (buf[pos] << 8)); pos++; hasCarry = false;
+        } else if (pos + 1 < len) {
+          s = (int16_t)(buf[pos] | (buf[pos + 1] << 8)); pos += 2;
+        } else {
+          carry = buf[pos]; hasCarry = true; pos++; continue;
+        }
+        tmp[n++] = (int16_t)(s * SPK_VOLUME);
+      }
+      if (n) {
+        size_t bytesToWrite = n * sizeof(int16_t);
+        size_t bytesWritten = spk.write((uint8_t*)tmp, bytesToWrite);
+
+        Serial.printf(
+          "I2S requested: %u, written: %u\n",
+          (unsigned int)bytesToWrite,
+          (unsigned int)bytesWritten
+        );
+      }
+    }
+    return len;
+  }
+  size_t write(uint8_t) override { return 1; }
+  int available() override { return 0; }
+  int read() override { return -1; }
+  int peek() override { return -1; }
+ private:
+  uint32_t epoch; uint8_t carry = 0; bool hasCarry = false;
+};
+
+// Deepgram TTS (Kimi has no voice output, so use this)
+void speak(String text, uint32_t ep) {
+  text.replace("*", ""); text.replace("#", ""); text.replace("`", "");
+
+  JsonDocument d;
+  d["text"] = text;
+  String body; serializeJson(d, body);
+
+  WiFiClientSecure client; client.setInsecure();
+  HTTPClient http;
+  http.begin(client, "https://api.deepgram.com/v1/speak?model=aura-2-thalia-en&encoding=linear16&sample_rate=24000&container=none");
+  http.addHeader("Content-Type", "application/json");
+  http.addHeader("Authorization", String("Token ") + DEEPGRAM_KEY);
+  http.setTimeout(20000);
+  int code = http.POST(body);
+  Serial.printf("TTS HTTP code: %d\n", code);
+  if (code == 200) {
+    Serial.println("TTS: Receiving audio...");
+
+    I2SSink sink(ep);
+    int written = http.writeToStream(&sink);
+
+    Serial.printf("TTS audio write result: %d\n", written);
+
+    static int16_t zeros[480] = {0};
+    for (int i = 0; i < 5; i++) {
+        spk.write((uint8_t*)zeros, sizeof(zeros));
+    }
+
+    Serial.println("TTS: Playback finished");
+  } else {
+    Serial.printf("TTS error: %d\n", code);
+  } 
+  http.end();
+}
+
+// If only "Paul" is called (short sentence), reply with a fixed greeting
+const char* PAUL_GREETING = "Hi, how can I help you?";
+
+bool isPaulCall(String q) {
+  q.toLowerCase();
+  if (q.length() > 16) return false;            // Long sentences are treated as normal questions
+  return q.indexOf("paul") >= 0 || q.indexOf("pawl") >= 0;   // May be recognized as "폴" in Korean
+}
+
+void aiEnter() {
+  setDisp("AI mode\nListening...", true);
+  flushMic(100);
+}
+
+void aiStep(uint32_t ep) {
+  static int16_t chunk[CHUNK], prev[CHUNK];
+  static size_t prevN = 0;
+  int level;
+  size_t got = readMicChunk(chunk, CHUNK, &level);
+  if (got == 0) return;
+
+#if DEBUG_LEVEL
+  static uint32_t lastPrint = 0;
+  if (millis() - lastPrint > 500) { Serial.printf("level=%d\n", level); lastPrint = millis(); }
+#endif
+
+  if (level < VAD_START) {                      // Not speaking yet
+    memcpy(prev, chunk, got * 2); prevN = got;
+    return;
+  }
+
+  // ---- Start recording ----
+  int16_t* pcm = (int16_t*)(recRaw + 44);
+  size_t n = 0;
+  if (prevN) { memcpy(pcm, prev, prevN * 2); n += prevN; prevN = 0; }
+  memcpy(pcm + n, chunk, got * 2); n += got;
+  setDisp("AI mode\nListening... *", true);
+
+  uint32_t silentMs = 0;
+  while (!aborted(ep) && n + CHUNK <= recMaxSamples) {
+    got = readMicChunk(chunk, CHUNK, &level);
+    if (!got) continue;
+    memcpy(pcm + n, chunk, got * 2); n += got;
+    if (level < VAD_STOP) silentMs += got * 1000 / MIC_RATE; else silentMs = 0;
+    if (silentMs >= SILENCE_END_MS) break;
+  }
+  if (aborted(ep)) return;
+  if ((n * 1000 / MIC_RATE) < MIN_REC_MS) return;
+
+  // ---- 1) Speech recognition ----
+  Serial.println("DEBUG 1: Starting transcription");
+  setDisp("Recognizing...", true);
+
+  writeWavHeader(recRaw, n * 2);
+  String q;
+
+  Serial.println("DEBUG 2: Sending audio to Deepgram");
+
+  bool ok = transcribe(recRaw, 44 + n * 2, q);
+
+  Serial.println("DEBUG 3: Deepgram request finished");
+  Serial.print("STT success: ");
+  Serial.println(ok);
+  Serial.print("Recognized text: ");
+  Serial.println(q);
+  if (aborted(ep)) return;
+  q.trim();
+  if (!ok) { setDisp("Recognition error", true); vTaskDelay(pdMS_TO_TICKS(1500)); setDisp("AI mode\nListening...", true); return; }
+  if (q.length() == 0) { setDisp("AI mode\nListening...", true); return; }
+
+  Serial.println("STT: " + q);
+
+  // ---- 2) If "Paul" is called, greet; otherwise ask Kimi ----
+  String a;
+  if (isPaulCall(q)) {
+    a = PAUL_GREETING;
+  } else {
+    setDisp("Me: " + q, false);
+    ok = askKimi(q, a);
+    if (aborted(ep)) return;
+    if (!ok) {
+      setDisp("AI response error\nCode: " + String(g_lastAiCode), true);
+      vTaskDelay(pdMS_TO_TICKS(3000));
+      setDisp("AI mode\nListening...", true);
+      return;
+    }
+  }
+
+  // ---- 3) Show on screen + voice output ----
+  setDisp(a, false);
+  speak(a, ep);
+  if (!aborted(ep)) flushMic(400);              // Discard speaker sound picked up by mic
+}
+
+// ===================== Worker task (core 0) =====================
+void enterMode(Mode m) {
+  if (m == MODE_STT) sttEnter();
+  else if (m == MODE_AI) aiEnter();
+}
+void leaveMode(Mode m) {
+  if (m == MODE_STT) sttLeave();
+}
+
+void workerTask(void*) {
+  Mode active = MODE_CLOCK;
+  uint32_t activeEp = 0;
+  for (;;) {
+    if (g_epoch != activeEp) {
+      leaveMode(active);
+      activeEp = g_epoch;
+      active = g_mode;
+      enterMode(active);
+    }
+    if (active == MODE_CLOCK) { vTaskDelay(pdMS_TO_TICKS(50)); continue; }
+    if (WiFi.status() != WL_CONNECTED) {
+      WiFi.reconnect(); vTaskDelay(pdMS_TO_TICKS(1000)); continue;
+    }
+    if (active == MODE_AI) aiStep(activeEp);
+    else                   sttStep();
+  }
+}
+
+// ===================== Buttons / modes =====================
+
+Btn btnAI  = {PIN_BTN_AI,  HIGH, 0};
+Btn btnSTT = {PIN_BTN_STT, HIGH, 0};
+
+bool pressed(Btn& b) {
+  bool r = digitalRead(b.pin);
+  if (r != b.last && millis() - b.t > 30) {
+    b.t = millis(); b.last = r;
+    if (r == LOW) return true;
+  }
+  return false;
+}
+
+void setMode(Mode m) {
+  if (m == MODE_AI)       setDisp("AI mode\nPreparing...", true);
+  else if (m == MODE_STT) setDisp("Caption mode\nPreparing...", true);
+  g_mode = m;
+  g_epoch = g_epoch + 1;
+}
+
+// ===================== setup / loop =====================
+void setup() {
+  Serial.begin(115200);
+  pinMode(PIN_BTN_AI,  INPUT_PULLUP);
+  pinMode(PIN_BTN_STT, INPUT_PULLUP);
+  dispMutex = xSemaphoreCreateMutex();
+
+  Wire.begin(PIN_OLED_SDA, PIN_OLED_SCL);
+  u8g2.begin();
+  u8g2.setBusClock(400000);
+  u8g2.enableUTF8Print();
+
+  drawBoot("Connecting WiFi..");
+  WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  uint32_t t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 20000) delay(200);
+  if (WiFi.status() != WL_CONNECTED) {
+  drawBoot("WiFi failed");
+  Serial.println("WiFi FAILED");
+  } 
+  else {
+  drawBoot("WiFi connected");
+  Serial.println("WiFi CONNECTED");
+  Serial.println(WiFi.localIP());   // Print assigned IP
+  }
+  delay(3000);   // Pause 3 seconds so you can see the screen
+  configTzTime(TZ_INFO, "pool.ntp.org", "time.google.com");
+
+  // Microphone (onboard PDM)
+  mic.setPinsPdmRx(PIN_PDM_CLK, PIN_PDM_DATA);
+  if (!mic.begin(I2S_MODE_PDM_RX, MIC_RATE, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO))
+    Serial.println("Mic init failed");
+
+  // Speaker (MAX98357A)
+  spk.setPins(PIN_I2S_BCLK, PIN_I2S_LRC, PIN_I2S_DIN);
+
+  bool speakerOK = spk.begin(
+    I2S_MODE_STD,
+    TTS_RATE,
+    I2S_DATA_BIT_WIDTH_16BIT,
+    I2S_SLOT_MODE_MONO
+  );
+
+Serial.printf("Speaker initialization: %s\n",
+              speakerOK ? "SUCCESS" : "FAILED");
+
+  // Recording buffer (PSRAM)
+  recMaxSamples = (size_t)MAX_REC_SEC * MIC_RATE;
+  recRaw = (uint8_t*)ps_malloc(44 + recMaxSamples * 2);
+  if (!recRaw) {
+    drawBoot("Enable PSRAM!");
+    Serial.println("PSRAM not found. Tools > PSRAM > OPI PSRAM");
+    delay(3000);
+  }
+
+  xTaskCreatePinnedToCore(workerTask, "worker", 24576, nullptr, 1, nullptr, 0);
+  Serial.println("Speaker test started");
+
+  int16_t testBuffer[256];
+
+  for (int i = 0; i < 256; i++) {
+    testBuffer[i] = (i % 40 < 20) ? 5000 : -5000;
+  }
+
+  for (int j = 0; j < 100; j++) {
+    spk.write((uint8_t*)testBuffer, sizeof(testBuffer));
+  }
+
+  Serial.println("Speaker test finished");
+}
+
+void loop() {
+  if (pressed(btnAI))  setMode(g_mode == MODE_AI  ? MODE_CLOCK : MODE_AI);
+  if (pressed(btnSTT)) setMode(g_mode == MODE_STT ? MODE_CLOCK : MODE_STT);
+
+  if (g_mode == MODE_CLOCK) drawClock();
+  else                      drawTextScreen();
+  delay(100);
+}
